@@ -65,7 +65,7 @@ class RayCastingTester:
         undistorted = cv2.undistortPoints(pts, self.K, self.dist)
         x_norm, y_norm = undistorted[0, 0]
 
-        P_cam = -z_estimated_mm * np.array([x_norm, y_norm, 1.0], dtype=np.float64)
+        P_cam = z_estimated_mm * np.array([x_norm, y_norm, 1.0], dtype=np.float64)
         p_world = self.R.T @ P_cam + self.C_robot
         #print(p_world)
 
@@ -247,7 +247,7 @@ class CameraRayCastRunner(threading.Thread):
 
                     # 2. Compute 3D world position in Robot Frame
                     p_world, _ = self.tester.pixel_to_world_3d(u_px, v_px, dist_to_bag)
-                    bag_height = p_world[2]
+                    bag_height = -p_world[2]
 
                     # Render target markers
                     u_i, v_i = int(u_px), int(v_px)
@@ -256,7 +256,7 @@ class CameraRayCastRunner(threading.Thread):
 
                     # Display metrics aligned with OBB position
                     text_z = f"Dist: {dist_to_bag:.1f}mm | Height: {bag_height:.1f}mm"
-                    text_world = f"World: [{p_world[0]:.1f}, {p_world[1]:.1f}, {p_world[2]:.1f}]"
+                    text_world = f"World: [{p_world[0]:.1f}, {p_world[1]:.1f}, {-p_world[2]:.1f}]"
                     
                     cv2.putText(draw, text_z, (text_x, max(15, text_y - 25)),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)

@@ -18,8 +18,8 @@ ANCHOR_WORLD_X = 80.0     # mm, Current_X when aligned with cx, cy
 ANCHOR_WORLD_Y = 50.0     # mm, Current_Y when aligned with cx, cy
 
 # Axis sign mapping between image frame and robot frame
-SIGN_X = +1   # Change to -1 if +image_col corresponds to -X_robot
-SIGN_Y = +1   # Change to -1 if +image_row corresponds to -Y_robot
+SIGN_X = 1   # Change to -1 if +image_col corresponds to -X_robot
+SIGN_Y = 1   # Change to -1 if +image_row corresponds to -Y_robot
 
 # Image pair list: (filename, robot Z-lowered value in mm)
 IMAGE_Z_PAIRS = [
@@ -42,7 +42,7 @@ def build_object_points(anchor_row, anchor_col, anchor_x, anchor_y, sign_x, sign
             idx = r * cols + c
             world_x = anchor_x + sign_x * (c - anchor_col) * SQUARE_SIZE_X_MM
             world_y = anchor_y + sign_y * (r - anchor_row) * SQUARE_SIZE_Y_MM
-            obj_pts[idx] = [world_x, world_y, float(z_robot)]   # Z level set according to z_robot
+            obj_pts[idx] = [world_x, world_y, -float(z_robot)]   # Z level set according to z_robot
     return obj_pts
 
 

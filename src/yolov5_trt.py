@@ -232,6 +232,8 @@ class YoLov5TRT(object):
         output_bbox = self.host_outputs[0]
         output_proto_mask = self.host_outputs[1]
 
+        result_masks = np.array([])
+
         for i in range(len(raw_frames)):
             num = int(output_bbox[i * self.det_output_length])
             pred = np.reshape(output_bbox[i * self.det_output_length + 1 :], (-1, self.det_row_output_length))[:num, :]
@@ -247,11 +249,11 @@ class YoLov5TRT(object):
                 result_masks = self.process_mask(output_proto_mask, result_proto_coef, result_boxes, batch_origin_h[i], batch_origin_w[i])
                 self.draw_mask(result_masks, [self.colors_obj(x, True) for x in result_classid], batch_image_raw[i], enable_draw)
                 
-                for j in range(len(result_boxes)):
-                    label = "{}:{:.2f}".format(self.classes[int(result_classid[j])], result_scores[j])
-                    self.plot_one_box(result_boxes[j], batch_image_raw[i], color=self.colors_obj(result_classid[j], True), label=label)
+                #for j in range(len(result_boxes)):
+                    #label = "{}:{:.2f}".format(self.classes[int(result_classid[j])], result_scores[j])
+                    #self.plot_one_box(result_boxes[j], batch_image_raw[i], color=self.colors_obj(result_classid[j], True), label=label)
         
-        return batch_image_raw, end - start, boxes
+        return batch_image_raw, end - start, boxes, result_masks
 
     def destroy(self):
         self.ctx.pop()

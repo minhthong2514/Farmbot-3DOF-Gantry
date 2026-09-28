@@ -8,6 +8,7 @@ from yolov5_trt import YoLov5TRT
 # Load calibration data
 Camera_params = np.load("/home/minhthong/Desktop/code/farmbot/calib-camera/camera_params.npz")
 Camera_offsets = np.load("/home/minhthong/Desktop/code/farmbot/calib-camera/camera_offset.npz")
+Camera_extrinsic = np.load("/home/minhthong/Desktop/code/farmbot/calib-camera/camera_extrinsic.npz")
 
 # =========================
 # Mapping class
@@ -26,16 +27,24 @@ class Mapping:
 
         # Homography and intrinsic matrix
         self.H_tissue = Camera_params["H_tissue"]
-        self.H_bag = Camera_params["H_bag"]
-        self.H = self.H_bag                                 # Default is Homo of bag
+        # self.H_bag = Camera_params["H_bag"]
+        # self.H = self.H_bag                                 # Default is Homo of bag
+        self.H = self.H_tissue
         self.K = Camera_params["K"]
-        
+        self.dist = Camera_params["dist"]
+
+        # Ray-casting extrinsic
+        self.R = Camera_extrinsic["R"].astype(np.float64)
+        self.t = Camera_extrinsic["t"].astype(np.float64).reshape(3, 1)
+        self.C_robot = (-self.R.T @ self.t).ravel()
+
         # Fixed mechanical offset (camera -> gripper), measured manually
-        # self.camera_gripper_mm = np.array([16.0, -24.25], dtype=np.float32)
+        self.camera_gripper_mm = np.array([16.0, -24.25], dtype=np.float32)
+
         # self.camera_gripper_mm = np.array([11.0, -29.25], dtype=np.float32)
         self.offset_tissue = Camera_offsets["offset_tissue"] * -1.0
-        self.offset_bag = Camera_offsets["offset_bag"] * -1.0
-        self.camera_gripper_mm = self.offset_bag            # Default is offset of bag
+        # self.offset_bag = Camera_offsets["offset_bag"] * -1.0
+        # self.camera_gripper_mm = self.offset_bag            # Default is offset of bag
         #print(self.offset_bag, self.offset_tissue, self.camera_gripper_mm)
         # Current camera position in base coordinate (updated externally)
         self.base_camera_mm = np.array([0.0, 0.0], dtype=np.float32)
@@ -54,6 +63,9 @@ class Mapping:
         # Optical center mapped to mm
         P_center_mm = self.H @ p_center
         self.center_mm = P_center_mm[:2] / P_center_mm[2]
+
+        self.BAG_REAL_X_MM = 123.0
+        self.BAG_REAL_Y_MM = 86.0
 
     def import_camera_to_mapping(self, camera):
         self.camera = camera
@@ -79,7 +91,26 @@ class Mapping:
 
         # Relative to image center
         return P_mm - self.center_mm
+
+    def pixel_to_world_3d(self, u, v, z_estimated_mm):
+        pts = np.array([[[u, v]]], dtype=np.float64)
+        undistorted_pt = cv2.undistortPoints(pts, self.K, self.dist)
+        x_norm = undistorted_pt[0][0][0]
+        y_norm = undistorted_pt[0][0][1]
+
+        P_cam = z_estimated_mm * np.array([x_norm, y_norm, 1.0], dtype=np.float64)
+        P_world = self.R.T @ P_cam
+
+        return P_world   
     
+    def estimate_depth_from_bbox(self, bbox_w_px, bbox_h_px):
+        if bbox_w_px <= 0 or bbox_h_px <= 0:
+            return float(self.C_robot[2])
+        fx, fy = self.K[0, 0], self.K[1, 1]
+        z_from_x = (fx * self.BAG_REAL_X_MM) / float(bbox_w_px)
+        z_from_y = (fy * self.BAG_REAL_Y_MM) / float(bbox_h_px)
+        return (z_from_x + z_from_y) / 2.0
+        
     def update_object_from_pixel(self, all_object_pixels):
         # Update bag position in camera frame
         temp_list = []
@@ -101,7 +132,7 @@ class Mapping:
         with self.lock:
             self.base_camera_mm[:] = [x_mm, y_mm]
 
-    def compute_final_base_position(self, custom_objects=None):
+    def compute_final_base_position(self, custom_objects=None, is_3d=False):
         list_final_positions = []
 
         with self.lock:
@@ -115,18 +146,22 @@ class Mapping:
             if bags.ndim == 1:
                 bags = [bags]
 
-            for bag_offset in bags:
-                # Skip if this specific bag coordinate is invalid
-                if np.isnan(bag_offset).any():
-                    continue  
+            for item in bags:
+                if np.isnan(item).any():
+                    continue
 
-                # Calculate position: Base = Current_Robot + Offset_from_Camera - Mechanical_Offset
-                bag_base_mm = self.base_camera_mm + bag_offset
-                final_position = bag_base_mm - self.camera_gripper_mm    
-                target_x = final_position[0]
-                target_y = final_position[1]
+                if is_3d:
+                    sign_x = 1.0
+                    sign_y = 1.0
+                    target_x = self.base_camera_mm[0] + (sign_x * item[0]) - self.camera_gripper_mm[0]
+                    target_y = self.base_camera_mm[1] + (sign_y * item[1]) - self.camera_gripper_mm[1]
+                    final_position = np.array([target_x, target_y])
+                    #print(final_position)
+                else:
+                    bag_base_mm = self.base_camera_mm + item
+                    final_position = bag_base_mm - self.camera_gripper_mm
+                    target_x, target_y = final_position[0], final_position[1]
 
-                # SAFETY BOUNDARY CHECK: Only add if within Workspace limits
                 if 0 <= target_x <= self.limit_x_wp and 0 <= target_y <= self.limit_y_wp:
                     list_final_positions.append(final_position.copy())
 
@@ -150,13 +185,39 @@ class Mapping:
         # Update current position for calculating
         self.update_base_camera_position(self.uart.axes["X"], self.uart.axes["Y"])   
         
+        object_label = self.camera.get_current_detected_label()
+
         # Select Homography matrix and camera-gripper offset based on object type
         if object_label == "bag":
-            self.H = self.H_bag
-            self.camera_gripper_mm = self.offset_bag
-        else:
+            if self.camera is None:
+                return None
+            with self.camera.lock:
+                bags_data = list(self.camera.last_detected_bags) 
+
+            if not bags_data:
+                with self.lock:
+                    self.camera_bag_mm = None
+                return self.compute_final_base_position()
+
+            world_points = []
+            for item in bags_data:
+                u, v = item['center']
+                w_px, h_px = item['size_px']         
+                depth = self.estimate_depth_from_bbox(w_px, h_px)
+                p_world = self.pixel_to_world_3d(u, v, depth)
+                world_points.append(p_world)
+
+            with self.lock:
+                self.camera_bag_mm = np.array(world_points, dtype=np.float64)  
+
+            return self.compute_final_base_position(is_3d=True)
+
+        elif object_label in ("strawberry", "sweet potato"):
             self.H = self.H_tissue
             self.camera_gripper_mm = self.offset_tissue
+        else:
+            #print("[ERROR] object_label is missing/unknown in get_final_position!")
+            return None
 
         # Recalculate optical center in mm using current Homography matrix
         p_center = np.array([self.cx, self.cy, 1.0], dtype=np.float32)
@@ -165,21 +226,17 @@ class Mapping:
 
         # Get pixel coordinates from Camera thread safely
         if self.camera is not None:
-            pixels = []
-            if object_label == "bag":
-                pixels = self.camera.all_bag_pixels if self.camera.all_bag_pixels is not None else []
-            elif object_label in ["strawberry"]:
-                pixels = [t['center'] for t in self.camera.last_detected_strawberry]
-            elif object_label == "sweet potato":
-                pixels = [t['center'] for t in self.camera.last_detected_sweet_potato]
+            with self.camera.lock:
+                if object_label == "bag":
+                    pixels = list(self.camera.all_bag_pixels) if self.camera.all_bag_pixels else []
+                elif object_label in ["strawberry"]:
+                    pixels = [t['center'] for t in self.camera.last_detected_strawberry]
+                elif object_label == "sweet potato":
+                    pixels = [t['center'] for t in self.camera.last_detected_sweet_potato]
+                
+            # Always call update after check object label
+            self.update_object_from_pixel(pixels)
 
-            # Convert pixels to mm if list is not empty
-            if pixels:
-                self.update_object_from_pixel(pixels)
-            else:
-                with self.lock:
-                    self.camera_bag_mm = None
-            
         # Calculate final position
         final_position = self.compute_final_base_position()
         return final_position
@@ -294,9 +351,8 @@ class Mapping:
 
                         # Computing final position now
                         # raw_final_position = self.compute_final_base_position()
-                        label = self.camera.get_current_detected_label()
-                        raw_final_position = self.get_final_position(result, object_label=label)
-                        print(label)
+                        # label = self.camera.get_current_detected_label()
+                        raw_final_position = self.get_final_position(result)
                         print(f"Raw final position: {raw_final_position}")
                         if raw_final_position is not None:
                             list_raw_final_position.append(raw_final_position)
@@ -1032,13 +1088,14 @@ class CameraDetect(threading.Thread):
 
     # This function only use for returning the current label outside this class
     def get_current_detected_label(self):
-        if self.all_bag_pixels and len(self.all_bag_pixels) > 0:
-            return "bag"
-        elif self.last_detected_strawberry and len(self.last_detected_strawberry) > 0:
-            return "strawberry"
-        elif self.last_detected_sweet_potato and len(self.last_detected_sweet_potato) > 0:
-            return "sweet potato"
-        return None
+        with self.lock:
+            if self.all_bag_pixels and len(self.all_bag_pixels) > 0:
+                return "bag"
+            elif self.last_detected_strawberry and len(self.last_detected_strawberry) > 0:
+                return "strawberry"
+            elif self.last_detected_sweet_potato and len(self.last_detected_sweet_potato) > 0:
+                return "sweet potato"
+            return None
 
     # Detection pipeline function
     def is_real_bbox(self, x, y, w, h, frame_w=640, frame_h=480, margin=15):
@@ -1077,14 +1134,17 @@ class CameraDetect(threading.Thread):
     
     def infer_and_detect(self, frame):
         # The external model automatically draws masks and bboxes onto the raw frame
-        batch_results, infer_time, boxes = self.model.infer([frame], self.draw_mask)
+        batch_results, infer_time, boxes, masks = self.model.infer([frame], self.draw_mask)
         
         # Extract the processed frame containing standard AI overlays
         draw = batch_results[0]
-
+	
+        cx_i, cy_i = int(self.cx), int(self.cy)
+        cv2.circle(draw, (cx_i, cy_i), 5, (0, 0, 255), -1)
         h_frame, w_frame = frame.shape[:2]
         is_real_bbox = False
-        self.all_bag_pixels = []    # List of all bag positions (pixel)
+        # self.all_bag_pixels = []    # List of all bag positions (pixel)
+        local_bag_pixels = []
         bags_bboxes_mm = []         # List for separated bag data
         # tissues_bboxes_mm = []      # List for separated tissue data
         strawberry_bboxes_mm = []
@@ -1112,23 +1172,45 @@ class CameraDetect(threading.Thread):
                 size_text = f"{obj_w_mm}x{obj_h_mm}mm"
 
                 # Render object physical dimension values on the display interface
-                cv2.putText(draw, size_text, (x, y - 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+                #cv2.putText(draw, size_text, (x, y - 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
 
                 # Process the growth container unit ("sweet potato" represents the bag target)
                 if label == "bag":
                     if self.is_real_bbox(x, y, w, h, w_frame, h_frame):
-                        self.all_bag_pixels.append((u, v))
+                        u_final, v_final, w_px, h_px = u, v, float(w), float(h)  
+                        box_idx = len(bags_bboxes_mm)  
+                        if masks is not None and len(masks) > box_idx:
+                            raw_mask = masks[box_idx]
+                            if raw_mask is not None and raw_mask.size > 0:
+                                mask_gray = (raw_mask * 255).astype(np.uint8) if raw_mask.max() <= 1 else raw_mask.astype(np.uint8)
+                                kernel = np.ones((3, 3), np.uint8)
+                                mask_clean = cv2.morphologyEx(mask_gray, cv2.MORPH_OPEN, kernel)
+                                contours, _ = cv2.findContours(mask_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                                if contours:
+                                    valid_contours = [c for c in contours if cv2.contourArea(c) > 500]
+                                    if valid_contours:
+                                        c_max = max(valid_contours, key=cv2.contourArea)
+                                        rect = cv2.minAreaRect(c_max)
+                                        (u_obb, v_obb), (w_obb, h_obb), angle = rect
+                                        u_final, v_final = float(u_obb), float(v_obb)
+                                        w_px = float(max(w_obb, h_obb))
+                                        h_px = float(min(w_obb, h_obb))
+
+                                        box_points = cv2.boxPoints(rect)
+                                        box_points = np.int0(box_points)
+                                        cv2.drawContours(draw, [box_points], 0, (0, 0, 255), 2)
+
+                        local_bag_pixels.append((u_final, v_final))
                         bags_bboxes_mm.append({
-                            'center': (u, v), 
-                            'bbox': [x1_b, y1_b, x2_b, y2_b], 
+                            'center': (u_final, v_final),
+                            'size_px': (w_px, h_px),       
+                            'bbox': [x1_b, y1_b, x2_b, y2_b],
                             'size': (obj_w_mm, obj_h_mm)
                         })
                         is_real_bbox = True
-                        
-                        # Render target reference tracking lines for hardware alignment verification
-                        cv2.circle(draw, (u, v), 5, (0, 0, 255), -1)        # Target center anchor
-                        cv2.circle(draw, (int(self.cx), int(self.cy)), 5, (255, 0, 0), -1)  # Optical center point
-                        cv2.line(draw, (int(self.cx), int(self.cy)), (u, v), (0, 255, 255), 2) # Offset vector
+
+                        cv2.circle(draw, (int(u_final), int(v_final)), 5, (0, 0, 255), -1)
+                        cv2.line(draw, (int(self.cx), int(self.cy)), (int(u_final), int(v_final)), (0, 255, 255), 2)
                 
                 # Separate list feeding for strawberry
                 elif label == "strawberry":
@@ -1151,38 +1233,51 @@ class CameraDetect(threading.Thread):
                     cv2.circle(draw, (u, v), 5, (0, 255, 255), -1) 
                     cv2.circle(draw, (int(self.cx), int(self.cy)), 5, (255, 0, 0), -1)  
                     cv2.line(draw, (int(self.cx), int(self.cy)), (u, v), (0, 255, 255), 2)
-                
-        if is_real_bbox and self.all_bag_pixels:
-            # Inject raw pixels into homography calculation arrays
-            self.mapping.update_object_from_pixel(self.all_bag_pixels)          
-            camera_bag_mm_list = self.mapping.get_camera_bag_mm()       
-            list_final_positions = self.mapping.compute_final_base_position()   
 
-            # Display calculated absolute robot base destination targets (Gantry Frame coordinates)
-            if list_final_positions is not None:
-                for i, pos in enumerate(list_final_positions):
-                    y_offset = 30 + (i * 30)
-                    cv2.putText(draw, f"Bag-{i+1}: X={pos[0]:.1f}, Y={pos[1]:.1f} mm",
-                                (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-            
-            # Display relative camera lens offset dimensions alongside individual objects
-            for j, (u_p, v_p) in enumerate(self.all_bag_pixels):
-                if j < len(camera_bag_mm_list):
-                    mm_val = camera_bag_mm_list[j]
-                    cv2.putText(draw, f"({mm_val[0]:.1f}, {mm_val[1]:.1f})mm", 
-                                (u_p + 8, v_p + 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 0), 2)
-        
-        # Safely pipe structural frames data to global thread monitoring attributes
         with self.lock:
+            self.all_bag_pixels = local_bag_pixels
             self.last_detected_bags = bags_bboxes_mm
-            # self.last_detected_tissues = tissues_bboxes_mm
             self.last_detected_strawberry = strawberry_bboxes_mm
             self.last_detected_sweet_potato = sweet_potato_bboxes_mm
+                  
+        if is_real_bbox and self.all_bag_pixels:
+            for i, item in enumerate(bags_bboxes_mm):
+                u, v = item['center']
+                w_px, h_px = item['size_px']
+
+                # Estimate depth (camera-to-bag distance) via ray-casting
+                depth_h = self.mapping.estimate_depth_from_bbox(w_px, h_px)
+                p_world = self.mapping.pixel_to_world_3d(u, v, depth_h)
+
+                # Back-derive real length/width (mm) from pixel size + estimated depth
+                fx, fy = self.K[0, 0], self.K[1, 1]
+                length_mm = w_px * depth_h / fx
+                width_mm = h_px * depth_h / fy
+                height_mm = -(float(self.mapping.C_robot[2]) + float(p_world[2]))
+
+                # Real-world offset (mm) from camera optical center to bag center, robot-aligned axes
+                dx, dy, dz = float(p_world[0]), float(p_world[1]), float(p_world[2])
+
+                # Draw dimension + offset info near top-left of frame
+                y_offset = 70 + (i * 30)
+                text_info = f"Bag-{i+1}: {length_mm:.1f}x{width_mm:.1f}x{height_mm:.1f}mm"
+                cv2.putText(draw, text_info, (20, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+
+                # Draw compact size label right next to the bag center
+                cv2.putText(draw, f"dX={dx:.1f} dY={dy:.1f} dZ={dz:.1f}",
+                            (int(u) + 8, int(v) + 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
+                    
+        # Safely pipe structural frames data to global thread monitoring attributes
+        # with self.lock:
+        #     self.last_detected_bags = bags_bboxes_mm
+        #     # self.last_detected_tissues = tissues_bboxes_mm
+        #     self.last_detected_strawberry = strawberry_bboxes_mm
+        #     self.last_detected_sweet_potato = sweet_potato_bboxes_mm
         
         # Reset relative tracking coordinate storage if data becomes unstable
-        if not is_real_bbox:
-            with self.mapping.lock:
-                self.mapping.camera_bag_mm = np.array([np.nan, np.nan], dtype=np.float32)
+        # if not is_real_bbox:
+        #     with self.mapping.lock:
+        #         self.mapping.camera_bag_mm = np.array([np.nan, np.nan], dtype=np.float32)
 
         # Calculate System FPS and Overlay performance text onto the frame
         curr_time = time.time()
@@ -1191,6 +1286,6 @@ class CameraDetect(threading.Thread):
         self.prev_time = curr_time
 
         # Display time of FPS and latency
-        cv2.putText(draw, f"FPS: {fps:.1f}", (20, 40), 1, 1.5, (0, 255, 0), 2)
-        cv2.putText(draw, f"Inference time: {infer_time*1000:.1f}ms", (20, 80), 1, 1.5, (0, 255, 0), 2)
+        cv2.putText(draw, f"FPS: {fps:.1f} | Infer: {infer_time*1000:.1f}ms", (20, 40), 1, 1.5, (0, 255, 0), 2)
+
         return draw
