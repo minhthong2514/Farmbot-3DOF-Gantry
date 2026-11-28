@@ -7,7 +7,7 @@ from yolov5_trt import YoLov5TRT
 # --- CẤU HÌNH ---
 ENGINE_PATH = "/home/minhthong/Desktop/code/farmbot/models/nano/farmbot_seg_model.engine"
 PLUGIN_PATH = "/home/minhthong/Desktop/code/farmbot/models/nano/libmyplugins.so"
-LABELS = ["bag", "strawberry", "sweet potato"]
+LABELS = ["bag", "banana", "strawberry", "sweet potato"]
 CONF_THRESHOLD = 0.8
 IOU_THRESHOLD = 0.45
 

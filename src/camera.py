@@ -67,6 +67,10 @@ class Mapping:
         self.BAG_REAL_X_MM = 123.0
         self.BAG_REAL_Y_MM = 86.0
 
+        # Sprout tray plane in the robot frame (Z points down: higher than the table => negative)
+        self.TRAY_HEIGHT_ABOVE_TABLE_MM = 0.0
+        self.Z_TRAY_MM = -self.TRAY_HEIGHT_ABOVE_TABLE_MM
+
     def import_camera_to_mapping(self, camera):
         self.camera = camera
 
@@ -105,11 +109,22 @@ class Mapping:
     
     def estimate_depth_from_bbox(self, bbox_w_px, bbox_h_px):
         if bbox_w_px <= 0 or bbox_h_px <= 0:
-            return float(self.C_robot[2])
+            return abs(float(self.C_robot[2]))
         fx, fy = self.K[0, 0], self.K[1, 1]
         z_from_x = (fx * self.BAG_REAL_X_MM) / float(bbox_w_px)
         z_from_y = (fy * self.BAG_REAL_Y_MM) / float(bbox_h_px)
         return (z_from_x + z_from_y) / 2.0
+    
+    def estimate_depth_from_plane(self, u, v, z_plane_mm):
+        # Depth along the camera ray so that the point lies on the horizontal plane Z = z_plane_mm
+        pts = np.array([[[u, v]]], dtype=np.float64)
+        undistorted_pt = cv2.undistortPoints(pts, self.K, self.dist)
+        ray_cam = np.array([undistorted_pt[0][0][0], undistorted_pt[0][0][1], 1.0], dtype=np.float64)
+        v_z = (self.R.T @ ray_cam)[2]
+        if abs(v_z) < 1e-9:
+            return None   
+        
+        return (z_plane_mm - self.C_robot[2]) / v_z
         
     def update_object_from_pixel(self, all_object_pixels):
         # Update bag position in camera frame
@@ -185,7 +200,10 @@ class Mapping:
         # Update current position for calculating
         self.update_base_camera_position(self.uart.axes["X"], self.uart.axes["Y"])   
         
-        object_label = self.camera.get_current_detected_label()
+        # object_label = self.camera.get_current_detected_label()
+        # Only auto-detect when the caller did not pass a usable label
+        if object_label not in ("bag", "banana", "strawberry", "sweet potato"):
+            object_label = self.camera.get_current_detected_label()
 
         # Select Homography matrix and camera-gripper offset based on object type
         if object_label == "bag":
@@ -212,35 +230,31 @@ class Mapping:
 
             return self.compute_final_base_position(is_3d=True)
 
-        elif object_label in ("strawberry", "sweet potato"):
-            self.H = self.H_tissue
-            self.camera_gripper_mm = self.offset_tissue
+        elif object_label in ("banana", "strawberry", "sweet potato"):
+            with self.camera.lock:
+                if object_label == "banana":
+                    items = list(self.camera.last_detected_banana)
+                elif object_label == "strawberry":
+                    items = list(self.camera.last_detected_strawberry)
+                else:
+                    items = list(self.camera.last_detected_sweet_potato)
+            
+            world_points = []
+            for item in items:
+                u, v = item['center']
+                depth = self.estimate_depth_from_plane(u, v, self.Z_TRAY_MM)
+                if depth is None:
+                    continue
+                world_points.append(self.pixel_to_world_3d(u, v, depth))
+
+            with self.lock:
+                self.camera_bag_mm = np.array(world_points, dtype=np.float64) if world_points else None
+
+            return self.compute_final_base_position(is_3d=True)
         else:
             #print("[ERROR] object_label is missing/unknown in get_final_position!")
             return None
-
-        # Recalculate optical center in mm using current Homography matrix
-        p_center = np.array([self.cx, self.cy, 1.0], dtype=np.float32)
-        P_center_mm = self.H @ p_center
-        self.center_mm = P_center_mm[:2] / P_center_mm[2]
-
-        # Get pixel coordinates from Camera thread safely
-        if self.camera is not None:
-            with self.camera.lock:
-                if object_label == "bag":
-                    pixels = list(self.camera.all_bag_pixels) if self.camera.all_bag_pixels else []
-                elif object_label in ["strawberry"]:
-                    pixels = [t['center'] for t in self.camera.last_detected_strawberry]
-                elif object_label == "sweet potato":
-                    pixels = [t['center'] for t in self.camera.last_detected_sweet_potato]
-                
-            # Always call update after check object label
-            self.update_object_from_pixel(pixels)
-
-        # Calculate final position
-        final_position = self.compute_final_base_position()
-        return final_position
-
+        
     def wait_for_arrival(self, request):
         arrival_flag = False
         while not arrival_flag:
@@ -352,7 +366,7 @@ class Mapping:
                         # Computing final position now
                         # raw_final_position = self.compute_final_base_position()
                         # label = self.camera.get_current_detected_label()
-                        raw_final_position = self.get_final_position(result)
+                        raw_final_position = self.get_final_position(result, object_label="bag")            # Mapping must detect only bag, no need to detect other labels
                         print(f"Raw final position: {raw_final_position}")
                         if raw_final_position is not None:
                             list_raw_final_position.append(raw_final_position)
@@ -559,7 +573,9 @@ class Mapping:
             return int(final_x), int(final_y)
         
         with self.camera.lock:
-            if object_label == "strawberry":
+            if object_label == "banana":
+                detected_at_bag = list(self.camera.last_detected_banana)
+            elif object_label == "strawberry":
                 detected_at_bag = list(self.camera.last_detected_strawberry)
             elif object_label == "sweet potato":
                 detected_at_bag = list(self.camera.last_detected_sweet_potato)
@@ -571,7 +587,7 @@ class Mapping:
         if not detected_bags: 
             return int(final_x), int(final_y)
 
-        bag_w, bag_h = detected_bags[0]['size']
+        bag_w, bag_h = self.BAG_REAL_X_MM, self.BAG_REAL_Y_MM
         w2, h2 = self.current_tissue_size 
 
         # Define priority patterns based on margin
@@ -600,16 +616,25 @@ class Mapping:
         search_points = priority_points[start_idx:] + priority_points[:start_idx]
 
         chosen_offset = None
+        cam_x, cam_y = self.uart.axes["X"], self.uart.axes["Y"]   # camera position while scanning the bag
+
         for target_x, target_y in search_points:
             is_valid = True
             for tissue in detected_at_bag:
                 w1, h1 = tissue['size']
-                x1, y1 = self.pixel_to_world(tissue['center'][0], tissue['center'][1])
-                
+                u, v = tissue['center']
+                depth = self.estimate_depth_from_plane(u, v, self.Z_TRAY_MM)
+                if depth is None:
+                    continue
+                off = self.pixel_to_world_3d(u, v, depth)
+                # Tissue position in the same "final position" frame as bag_base_pos
+                x1 = cam_x + off[0] - self.camera_gripper_mm[0]
+                y1 = cam_y + off[1] - self.camera_gripper_mm[1]
+
                 req_dist_x = (w1 / 2) + (w2 / 2) + gap_dist
                 req_dist_y = (h1 / 2) + (h2 / 2) + gap_dist
 
-                if abs(target_x - x1) < req_dist_x and abs(target_y - y1) < req_dist_y:
+                if abs(bag_base_pos[0] + target_x - x1) < req_dist_x and abs(bag_base_pos[1] + target_y - y1) < req_dist_y:
                     is_valid = False
                     break
             
@@ -728,11 +753,11 @@ class Mapping:
                         result = self.uart.incoming_mailbox.get(timeout=2.0)
                         if result["type"] == 6:
                             # Use target_type="tissue" to fetch seedlings from self.camera
-                            list_tissues = self.get_final_position(result, object_label="tissue")
-                            with self.camera.lock:
-                                if self.camera.last_detected_tissues:
-                                    self.current_tissue_size = self.camera.last_detected_tissues[0]['size']
-
+                            target_label, tissue_size = self.camera.get_tissue_target()
+                            if target_label is not None:
+                                self.current_tissue_size = tissue_size
+                                list_tissues = self.get_final_position(result, object_label=target_label)
+                                
                             arrival_source = result
                     except queue.Empty:
                         self.uart.send_data(frame_source)
@@ -842,6 +867,7 @@ class Mapping:
             while current_tasks:
                 # --- STEP 1: MOVE TO FIXED PICKUP STATION (30, 50) ---
                 with self.camera.lock:
+                    self.camera.last_detected_banana = []
                     self.camera.last_detected_strawberry = []
                     self.camera.last_detected_sweet_potato = []
 
@@ -859,7 +885,10 @@ class Mapping:
                         if result["type"] == 6:
                             # Read camera memory to check what model currently detects
                             with self.camera.lock:
-                                if len(self.camera.last_detected_strawberry) > 0:
+                                if len(self.camera.last_detected_banana) > 0:
+                                    target_label = "banana"
+                                    self.current_tissue_size = self.camera.last_detected_banana[0]['size']
+                                elif len(self.camera.last_detected_strawberry) > 0:
                                     target_label = "strawberry"
                                     self.current_tissue_size = self.camera.last_detected_strawberry[0]['size']
                                 elif len(self.camera.last_detected_sweet_potato) > 0:
@@ -895,7 +924,9 @@ class Mapping:
                     self.moveZ_Up_Down() 
 
                     with self.camera.lock:
-                        if target_label == "strawberry":
+                        if target_label == "banana":
+                            self.camera.last_detected_banana = []
+                        elif target_label == "strawberry":
                             self.camera.last_detected_strawberry = []
                         elif target_label == "sweet potato":
                             self.camera.last_detected_sweet_potato = []
@@ -978,6 +1009,7 @@ class CameraDetect(threading.Thread):
         self.all_bag_pixels = None
         self.last_detected_bags = []
         # self.last_detected_tissues = []
+        self.last_detected_banana = []     
         self.last_detected_strawberry = []
         self.last_detected_sweet_potato = []
 
@@ -985,7 +1017,7 @@ class CameraDetect(threading.Thread):
         self.INPUT_SIZE = 640
         self.IOU_THRESH = 0.45
         self.CONF_THRESH = 0.8
-        self.classes = ["bag", "strawberry", "sweet potato"]
+        self.classes = ["bag", "banana", "strawberry", "sweet potato"]
 
         # ---------------- Camera calibration ----------------
         self.K = Camera_params["K"]
@@ -1013,8 +1045,12 @@ class CameraDetect(threading.Thread):
         self.display_thread = None
         self.capture_thread = None
 
+        # Others config
         self.cx = self.K[0, 2]
-        self.cy = self.K[1, 2]
+        self.cy = self.K[1, 2]        
+        self.MIN_MASK_AREA = {"bag": 500, "banana": 150, "strawberry": 100, "sweet potato": 100}
+        self.CLASS_COLORS = {"bag": (0, 0, 255), "banana": (0, 165, 255), "strawberry": (0, 255, 0), "sweet potato": (0, 255, 255)}
+    
     # ==========================================================
     # Public control
     # ==========================================================
@@ -1091,6 +1127,8 @@ class CameraDetect(threading.Thread):
         with self.lock:
             if self.all_bag_pixels and len(self.all_bag_pixels) > 0:
                 return "bag"
+            elif self.last_detected_banana and len(self.last_detected_banana) > 0:
+                return "banana"
             elif self.last_detected_strawberry and len(self.last_detected_strawberry) > 0:
                 return "strawberry"
             elif self.last_detected_sweet_potato and len(self.last_detected_sweet_potato) > 0:
@@ -1114,6 +1152,21 @@ class CameraDetect(threading.Thread):
             
         return True # Inside safe zone
 
+    def get_obb_from_mask(self, raw_mask, min_area):
+        # Return (u, v, long_side, short_side, box_points) of the largest contour, or None
+        if raw_mask is None or raw_mask.size == 0:
+            return None
+        mask_gray = (raw_mask * 255).astype(np.uint8) if raw_mask.max() <= 1 else raw_mask.astype(np.uint8)
+        mask_clean = cv2.morphologyEx(mask_gray, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        contours, _ = cv2.findContours(mask_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours = [c for c in contours if cv2.contourArea(c) > min_area]
+        if not contours:
+            return None
+        rect = cv2.minAreaRect(max(contours, key=cv2.contourArea))
+        (u, v), (w, h), _ = rect
+        
+        return float(u), float(v), float(max(w, h)), float(min(w, h)), np.int0(cv2.boxPoints(rect))
+    
     def get_object_size_mm(self, bbox):
         if bbox is None or len(bbox) < 4:
             print("[SIZE] Invalid bbox provided.")
@@ -1132,6 +1185,21 @@ class CameraDetect(threading.Thread):
         # Return rounded values for easier calculation
         return round(float(width_mm), 2), round(float(height_mm), 2)
     
+    def clear_tissue_detections(self):
+        with self.lock:
+            self.last_detected_banana = []
+            self.last_detected_strawberry = []
+            self.last_detected_sweet_potato = []
+
+    def get_tissue_target(self):
+        with self.lock:
+            for label, items in (("banana", self.last_detected_banana),
+                                 ("strawberry", self.last_detected_strawberry),
+                                 ("sweet potato", self.last_detected_sweet_potato)):
+                if items:
+                    return label, items[0]['size']
+        return None, None
+    
     def infer_and_detect(self, frame):
         # The external model automatically draws masks and bboxes onto the raw frame
         batch_results, infer_time, boxes, masks = self.model.infer([frame], self.draw_mask)
@@ -1147,12 +1215,14 @@ class CameraDetect(threading.Thread):
         local_bag_pixels = []
         bags_bboxes_mm = []         # List for separated bag data
         # tissues_bboxes_mm = []      # List for separated tissue data
+        banana_bboxes_mm = []
         strawberry_bboxes_mm = []
         sweet_potato_bboxes_mm = []
-
+        detections = {"bag": bags_bboxes_mm, "banana": banana_bboxes_mm, "strawberry": strawberry_bboxes_mm, "sweet potato": sweet_potato_bboxes_mm}
+        
         # Structure of each row in boxes: [x1, y1, x2, y2, confidence, class_id, ...]
         if boxes is not None and len(boxes) > 0:
-            for box in boxes:
+            for idx, box in enumerate(boxes):
                 x1_b, y1_b, x2_b, y2_b = box[:4]
                 class_id = int(box[5])
                 
@@ -1175,70 +1245,38 @@ class CameraDetect(threading.Thread):
                 #cv2.putText(draw, size_text, (x, y - 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
 
                 # Process the growth container unit ("sweet potato" represents the bag target)
+                if not self.is_real_bbox(x, y, w, h, w_frame, h_frame):
+                    continue   
+
+                # Default: axis-aligned bbox, replaced by the OBB when the mask is usable
+                u_final, v_final, w_px, h_px = float(u), float(v), float(w), float(h)
+                if masks is not None and len(masks) > idx:
+                    obb = self.get_obb_from_mask(masks[idx], self.MIN_MASK_AREA.get(label, 100))
+                    if obb is not None:
+                        u_final, v_final, w_px, h_px, box_points = obb
+                        cv2.drawContours(draw, [box_points], 0, self.CLASS_COLORS[label], 2)
+
+                detections[label].append({
+                    'center': (u_final, v_final),
+                    'size_px': (w_px, h_px),
+                    'bbox': [x1_b, y1_b, x2_b, y2_b],
+                    'size': (obj_w_mm, obj_h_mm)
+                })
+
                 if label == "bag":
-                    if self.is_real_bbox(x, y, w, h, w_frame, h_frame):
-                        u_final, v_final, w_px, h_px = u, v, float(w), float(h)  
-                        box_idx = len(bags_bboxes_mm)  
-                        if masks is not None and len(masks) > box_idx:
-                            raw_mask = masks[box_idx]
-                            if raw_mask is not None and raw_mask.size > 0:
-                                mask_gray = (raw_mask * 255).astype(np.uint8) if raw_mask.max() <= 1 else raw_mask.astype(np.uint8)
-                                kernel = np.ones((3, 3), np.uint8)
-                                mask_clean = cv2.morphologyEx(mask_gray, cv2.MORPH_OPEN, kernel)
-                                contours, _ = cv2.findContours(mask_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                                if contours:
-                                    valid_contours = [c for c in contours if cv2.contourArea(c) > 500]
-                                    if valid_contours:
-                                        c_max = max(valid_contours, key=cv2.contourArea)
-                                        rect = cv2.minAreaRect(c_max)
-                                        (u_obb, v_obb), (w_obb, h_obb), angle = rect
-                                        u_final, v_final = float(u_obb), float(v_obb)
-                                        w_px = float(max(w_obb, h_obb))
-                                        h_px = float(min(w_obb, h_obb))
+                    local_bag_pixels.append((u_final, v_final))
+                    is_real_bbox = True
 
-                                        box_points = cv2.boxPoints(rect)
-                                        box_points = np.int0(box_points)
-                                        cv2.drawContours(draw, [box_points], 0, (0, 0, 255), 2)
-
-                        local_bag_pixels.append((u_final, v_final))
-                        bags_bboxes_mm.append({
-                            'center': (u_final, v_final),
-                            'size_px': (w_px, h_px),       
-                            'bbox': [x1_b, y1_b, x2_b, y2_b],
-                            'size': (obj_w_mm, obj_h_mm)
-                        })
-                        is_real_bbox = True
-
-                        cv2.circle(draw, (int(u_final), int(v_final)), 5, (0, 0, 255), -1)
-                        cv2.line(draw, (int(self.cx), int(self.cy)), (int(u_final), int(v_final)), (0, 255, 255), 2)
-                
-                # Separate list feeding for strawberry
-                elif label == "strawberry":
-                    strawberry_bboxes_mm.append({
-                        'center': (u, v), 
-                        'bbox': [x1_b, y1_b, x2_b, y2_b], 
-                        'size': (obj_w_mm, obj_h_mm)
-                    })
-                    cv2.circle(draw, (u, v), 5, (0, 255, 0), -1) 
-                    cv2.circle(draw, (int(self.cx), int(self.cy)), 5, (255, 0, 0), -1)  
-                    cv2.line(draw, (int(self.cx), int(self.cy)), (u, v), (0, 255, 255), 2) 
-
-                # Separate list feeding for sweet potato
-                elif label == "sweet potato":
-                    sweet_potato_bboxes_mm.append({
-                        'center': (u, v), 
-                        'bbox': [x1_b, y1_b, x2_b, y2_b], 
-                        'size': (obj_w_mm, obj_h_mm)
-                    })
-                    cv2.circle(draw, (u, v), 5, (0, 255, 255), -1) 
-                    cv2.circle(draw, (int(self.cx), int(self.cy)), 5, (255, 0, 0), -1)  
-                    cv2.line(draw, (int(self.cx), int(self.cy)), (u, v), (0, 255, 255), 2)
+                cv2.circle(draw, (int(u_final), int(v_final)), 5, self.CLASS_COLORS[label], -1)
+                cv2.line(draw, (int(self.cx), int(self.cy)), (int(u_final), int(v_final)), (0, 255, 255), 2)
 
         with self.lock:
             self.all_bag_pixels = local_bag_pixels
             self.last_detected_bags = bags_bboxes_mm
+            self.last_detected_banana = banana_bboxes_mm
             self.last_detected_strawberry = strawberry_bboxes_mm
             self.last_detected_sweet_potato = sweet_potato_bboxes_mm
+
                   
         if is_real_bbox and self.all_bag_pixels:
             for i, item in enumerate(bags_bboxes_mm):
@@ -1289,3 +1327,4 @@ class CameraDetect(threading.Thread):
         cv2.putText(draw, f"FPS: {fps:.1f} | Infer: {infer_time*1000:.1f}ms", (20, 40), 1, 1.5, (0, 255, 0), 2)
 
         return draw
+    
