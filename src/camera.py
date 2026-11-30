@@ -17,13 +17,19 @@ class Mapping:
     def __init__(self, uart):
         self.uart = uart
         self.camera = None
-        self.limit_x_wp, self.limit_y_wp = np.array([200, 80], dtype=np.int32)
-        self.source_pickup_pos = np.array([120, 20], dtype=np.int32)
+        self.limit_x_wp, self.limit_y_wp, self.limit_z_wp = np.array([200, 80, 150], dtype=np.int32)
+        self.source_pickup_pos = np.array([180, 20], dtype=np.int32)
         self.step_move = 20
         self.dir_move = 1
         self.numbers_of_bag = 0
         self.tissues_per_bag = None
         self.final_positions_lst = []
+
+        # Auto-Z parameters separating seedling pickup vs. bag placement
+        self.Z_MAX_LIMIT_MM = 150.0             # Full downward stroke limit
+        self.SEEDLING_PICK_OFFSET_MM = 0.0      # Offset from Z_MAX_LIMIT_MM for seedlings near table
+        self.BAG_PASS_CLEARANCE_MM = 15.0       # Clearance above bag rim (10-20mm) when traveling with seedling
+        self.BAG_PLANT_DEPTH_MM = 20.0          # Depth below bag rim (mm) to insert/plant seedling
 
         # Homography and intrinsic matrix
         self.H_tissue = Camera_params["H_tissue"]
@@ -39,7 +45,7 @@ class Mapping:
         self.C_robot = (-self.R.T @ self.t).ravel()
 
         # Fixed mechanical offset (camera -> gripper), measured manually
-        self.camera_gripper_mm = np.array([16.0, -24.25], dtype=np.float32)
+        self.camera_gripper_mm = np.array([16.0, -24.25, 125.0], dtype=np.float32)
 
         # self.camera_gripper_mm = np.array([11.0, -29.25], dtype=np.float32)
         self.offset_tissue = Camera_offsets["offset_tissue"] * -1.0
@@ -189,6 +195,98 @@ class Mapping:
         with self.lock:
             return self.camera_bag_mm.copy()     
 
+    def _get_bag_height_from_camera(self):
+        if self.camera is None:
+            return None
+        with self.camera.lock:
+            bags_snapshot = list(self.camera.last_detected_bags)
+        if not bags_snapshot:
+            return None
+
+        best_bag = min(
+            bags_snapshot,
+            key=lambda b: (b['center'][0] - self.cx) ** 2 + (b['center'][1] - self.cy) ** 2
+        )
+        h_mm = best_bag.get('height_mm')
+        if h_mm is None:
+            u_b, v_b = best_bag['center']
+            w_px, h_px = best_bag['size_px']
+            depth_b = self.estimate_depth_from_bbox(w_px, h_px)
+            p_bag_3d = self.pixel_to_world_3d(u_b, v_b, depth_b)
+            h_mm = -(float(self.C_robot[2]) + float(p_bag_3d[2]))
+
+        if h_mm is None or np.isnan(h_mm) or np.isinf(h_mm) or h_mm < 0:
+            return None
+        return float(h_mm)
+
+    def _compute_z_pass_above_bag(self, bag_height_mm):
+        # Z smaller = higher up; if bag height is unknown, return 0 for safety
+        if bag_height_mm is None:
+            return 0
+        z_pass = (
+            self.Z_MAX_LIMIT_MM
+            - float(bag_height_mm)
+            - float(self.camera_gripper_mm[2])
+            - self.BAG_PASS_CLEARANCE_MM
+        )
+        return int(np.clip(round(z_pass), 0, self.Z_MAX_LIMIT_MM))
+
+    def _compute_z_plant_into_bag(self, bag_height_mm):
+        # Z larger = lower down (below bag rim); if bag height is unknown, return 0 for safety
+        if bag_height_mm is None:
+            return 0
+        z_rim = (
+            self.Z_MAX_LIMIT_MM
+            - float(bag_height_mm)
+            - float(self.camera_gripper_mm[2])
+        )
+        z_plant = z_rim + self.BAG_PLANT_DEPTH_MM
+        return int(np.clip(round(z_plant), 0, self.Z_MAX_LIMIT_MM))
+
+    def _align_optical_center_to_bag(self, request=2, max_iters=2, tol_mm=2.0, max_step_mm=25.0):
+        if self.camera is None:
+            return
+
+        fx, fy = float(self.K[0, 0]), float(self.K[1, 1])
+
+        for _ in range(max_iters):
+            with self.camera.lock:
+                bags_snapshot = list(self.camera.last_detected_bags)
+            if not bags_snapshot:
+                break
+
+            best_bag = min(
+                bags_snapshot,
+                key=lambda b: (b['center'][0] - self.cx) ** 2 + (b['center'][1] - self.cy) ** 2
+            )
+            u_b, v_b = best_bag['center']
+            w_px, h_px = best_bag['size_px']
+            depth_b = self.estimate_depth_from_bbox(w_px, h_px)
+
+            pts = np.array([[[u_b, v_b]], [[self.cx, self.cy]]], dtype=np.float64)
+            undist = cv2.undistortPoints(pts, self.K, self.dist, P=self.K)
+            du_px = float(undist[0, 0, 0] - undist[1, 0, 0])
+            dv_px = float(undist[0, 0, 1] - undist[1, 0, 1])
+
+            # Offset from optical center to bag center along camera optical axes
+            cam_dx = (du_px * depth_b) / fx
+            cam_dy = (dv_px * depth_b) / fy
+
+            step_x = float(np.clip(cam_dx, -max_step_mm, max_step_mm))
+            step_y = float(np.clip(cam_dy, -max_step_mm, max_step_mm))
+            if np.hypot(step_x, step_y) <= tol_mm:
+                break
+
+            next_x = int(np.clip(round(self.uart.axes["X"] + step_x), 0, self.limit_x_wp))
+            next_y = int(np.clip(round(self.uart.axes["Y"] + step_y), 0, self.limit_y_wp))
+            if next_x == self.uart.axes["X"] and next_y == self.uart.axes["Y"]:
+                break
+
+            self.uart.axes["X"], self.uart.axes["Y"] = next_x, next_y
+            self.uart.send_data([request, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper])
+            self.wait_for_arrival(request)
+            time.sleep(0.8)
+            
     def get_final_position(self, result, object_label=None):
         # Wait 1 second for the robot to stabilize
         time.sleep(1)
@@ -263,13 +361,18 @@ class Mapping:
                 if result["type"] == 6:
                     dist_x = abs(result["Current_X"] - self.uart.axes["X"])
                     dist_y = abs(result["Current_Y"] - self.uart.axes["Y"])
-                    if dist_x < 1.0 and dist_y < 1.0:
+                    dist_z = abs(result["Current_Z"] - self.uart.axes["Z"])
+                    if dist_x < 1.0 and dist_y < 1.0 and dist_z < 1.0:
                         arrival_flag = True
             except queue.Empty:
                 frame = [request, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper]
                 self.uart.send_data(frame)
                 
-    def moveZ_Up_Down(self, request=2):
+    def moveZ_Up_Down(self, request=2, safe_z_up=0):
+        z_pick = self.Z_MAX_LIMIT_MM - self.TRAY_HEIGHT_ABOVE_TABLE_MM - self.SEEDLING_PICK_OFFSET_MM
+        z_pick = int(np.clip(round(z_pick), 0, self.Z_MAX_LIMIT_MM))
+        z_up = int(np.clip(round(safe_z_up), 0, z_pick))
+
         # --- PHASE 1: MOVE GRIPPER DOWN ---
         # Open gripper firstly
         self.uart.gripper = 90
@@ -277,12 +380,14 @@ class Mapping:
         time.sleep(0.5)
 
         # Move Z after
-        self.uart.axes["Z"] = 45  
+        self.uart.axes["Z"] = z_pick  
         frame_down = [request, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper]
         self.uart.send_data(frame_down)
         print(f"\nMoving Z DOWN to: [{self.uart.axes['X'], self.uart.axes['Y'], self.uart.axes['Z']}]")
+        
         # Wait for Z to reach the DOWN position
         arrival_z_down = False
+        
         while not arrival_z_down:
             try:
                 result = self.uart.incoming_mailbox.get(timeout=2)
@@ -301,14 +406,14 @@ class Mapping:
         time.sleep(0.5)
 
         # --- PHASE 2: MOVE GRIPPER UP ---
-        self.uart.axes["Z"] = 0  # Set target to home position
+        self.uart.axes["Z"] = z_up  # Set target to home position
         frame_up = [request, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper]
         
         print(f"Moving Z UP to: [{self.uart.axes['X'], self.uart.axes['Y'], self.uart.axes['Z']}]")
         self.uart.send_data(frame_up)
 
         # Wait for Z to reach the UP position
-        arrival_z_up = False
+        arrival_z_up = False    
         while not arrival_z_up:
             try:
                 result = self.uart.incoming_mailbox.get(timeout=2)
@@ -461,7 +566,7 @@ class Mapping:
 
         if len(sorted_clusters) >= self.numbers_of_bag:
             if len(sorted_clusters) > self.numbers_of_bag:
-                count_n = len(sorted_clusters[self.numbers_of_bag-1])      # Last valid object count
+                count_n = len(sorted_clusters[self.numbers_of_bag - 1])      # Last valid object count
                 count_n_plus_1 = len(sorted_clusters[self.numbers_of_bag]) # First noise/suspected count
                 delta = count_n - count_n_plus_1
             
@@ -737,108 +842,140 @@ class Mapping:
 
             while current_tasks:
                 # --- STEP 1: MOVE TO FIXED SOURCE STATION ---
-                # Clear previous detection data before arriving at source
-                with self.camera.lock:
-                    self.camera.last_detected_tissues = []
+                self.camera.clear_tissue_detections()
 
-                self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"] = self.source_pickup_pos[0], self.source_pickup_pos[1], 0
+                self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"] = (
+                    int(self.source_pickup_pos[0]),
+                    int(self.source_pickup_pos[1]),
+                    0,
+                )
                 frame_source = [request, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper]
                 self.uart.send_data(frame_source)
-                
-                # Wait for Type 6 response to get actual source coordinates
+
                 arrival_source = None
                 list_tissues = None
+                target_label = None
+
                 while arrival_source is None:
                     try:
                         result = self.uart.incoming_mailbox.get(timeout=2.0)
                         if result["type"] == 6:
-                            # Use target_type="tissue" to fetch seedlings from self.camera
-                            target_label, tissue_size = self.camera.get_tissue_target()
-                            if target_label is not None:
+                            lbl, tissue_size = self.camera.get_tissue_target()
+                            if lbl is not None:
                                 self.current_tissue_size = tissue_size
-                                list_tissues = self.get_final_position(result, object_label=target_label)
-                                
-                            arrival_source = result
+                                detected_positions = self.get_final_position(result, object_label=lbl)
+                                if detected_positions and len(detected_positions) > 0:
+                                    target_label = lbl
+                                    list_tissues = detected_positions
+                                    arrival_source = result
+                                else:
+                                    self.uart.send_data(frame_source)
+                            else:
+                                self.uart.send_data(frame_source)
                     except queue.Empty:
                         self.uart.send_data(frame_source)
-                # --- STEP 2: PICKING PROCESS ---
-                if list_tissues and len(list_tissues) > 0:
-                    seed_pos = list_tissues[0] # Get the first position of tissue
-                    
-                    # Move to precise tissue coordinates
-                    self.uart.axes["X"], self.uart.axes["Y"] = int(seed_pos[0]), int(seed_pos[1])
-                    self.uart.send_data([request, self.uart.axes["X"], self.uart.axes["Y"], 0, self.uart.gripper])
-                    self.wait_for_arrival(request) 
-                    
-                    # Execute picking (Lifts Z back to 0 while keeping gripper closed)
-                    self.moveZ_Up_Down() 
 
-                    # Clear source detection data after picking is done
-                    with self.camera.lock:
-                        self.camera.last_detected_tissues = []
-                else:
+                # --- STEP 2: PICK SEEDLING & LIFT TO SAFE HEIGHT ---
+                if not (list_tissues and len(list_tissues) > 0):
                     print("[!] No tissue detected. Retrying source cycle...")
                     continue
 
-                # --- STEP 3: FIND NEAREST BAG (EUCLIDEAN DISTANCE) ---
+                seed_pos = list_tissues[0]
+                self.uart.axes["X"], self.uart.axes["Y"] = int(seed_pos[0]), int(seed_pos[1])
+                self.uart.send_data([request, self.uart.axes["X"], self.uart.axes["Y"], 0, self.uart.gripper])
+                self.wait_for_arrival(request)
+
+                # Default to Z=0 if bag height is not known yet
+                bag_h_before_pick = self._get_bag_height_from_camera()
+                z_pass_before_pick = self._compute_z_pass_above_bag(bag_h_before_pick)
+
+                self.moveZ_Up_Down(request=request, safe_z_up=z_pass_before_pick)
+                self.camera.clear_tissue_detections()
+
+                # --- STEP 3: SELECT NEAREST BAG (PREFER VISIBLE BAGS) ---
                 current_robot_pos = [self.uart.axes["X"], self.uart.axes["Y"]]
+                with self.camera.lock:
+                    visible_bags = list(self.camera.last_detected_bags)
+
+                visible_task_indices = []
+                for idx, task in enumerate(current_tasks):
+                    tx, ty = task[0][0], task[0][1]
+                    for b in visible_bags:
+                        w_px, h_px = b['size_px']
+                        depth_b = self.estimate_depth_from_bbox(w_px, h_px)
+                        p_b = self.pixel_to_world_3d(b['center'][0], b['center'][1], depth_b)
+                        bx = self.uart.axes["X"] + p_b[0] - self.camera_gripper_mm[0]
+                        by = self.uart.axes["Y"] + p_b[1] - self.camera_gripper_mm[1]
+                        if self.compute_euclidean_dist([tx, ty], [bx, by]) < 15.0:
+                            visible_task_indices.append(idx)
+                            break
+
+                candidate_indices = visible_task_indices if visible_task_indices else range(len(current_tasks))
                 nearest_idx = min(
-                    range(len(current_tasks)), 
+                    candidate_indices,
                     key=lambda i: self.compute_euclidean_dist(current_tasks[i][0], current_robot_pos)
                 )
                 target_bag_pos = current_tasks[nearest_idx][0]
 
-                # --- STEP 4: MOVE TO BAG AND RELEASE ---
-                # 4.1 MOVE CAMERA TO BAG CENTER (Inverse offset)
-                view_x = target_bag_pos[0] + self.camera_gripper_mm[0]
-                view_y = target_bag_pos[1] + self.camera_gripper_mm[1]
+                # --- STEP 4: MOVE CAMERA TO BAG CENTER & ALIGN (cx, cy) ---
+                view_x = int(np.clip(round(target_bag_pos[0] + self.camera_gripper_mm[0]), 0, self.limit_x_wp))
+                view_y = int(np.clip(round(target_bag_pos[1] + self.camera_gripper_mm[1]), 0, self.limit_y_wp))
+                travel_z = self.uart.axes["Z"]
 
-                self.uart.axes["X"], self.uart.axes["Y"] = int(view_x), int(view_y)
-                self.uart.send_data([request, self.uart.axes["X"], self.uart.axes["Y"], 0, self.uart.gripper])
+                self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"] = view_x, view_y, travel_z
+                self.uart.send_data([request, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper])
                 self.wait_for_arrival(request)
 
-                # 4.2 WAIT FOR AI TO SCAN THE BAG
                 time.sleep(1.5) 
-
-                # 4.3 CALCULATE FINAL DROP POSITION (Including Avoidance + Gripper Offset)
-                # Calculate how many tissues have already been dropped in this specific bag
-                # Calculation: Goal amount - Remaining amount in the task list
-                dropped_in_bag = self.tissues_per_bag - current_tasks[nearest_idx][1]
+                self._align_optical_center_to_bag(request=request)
                 
-                # Pass the count into the logic to ensure we pick a NEW corner
-                drop_x, drop_y = self.calculate_tissues_drop_pos(target_bag_pos, dropped_count=dropped_in_bag)
+                # --- STEP 5: COMPUTE PLANT SPOT & LOWER Z BELOW BAG RIM ---
+                target_bag_height = self._get_bag_height_from_camera()
+                z_pass = self._compute_z_pass_above_bag(target_bag_height)
+                z_plant = self._compute_z_plant_into_bag(target_bag_height)
 
-                # 4.4 MOVE GRIPPER TO TARGET
-                self.uart.axes["X"], self.uart.axes["Y"] = drop_x, drop_y
-                self.uart.send_data([request,self.uart.axes["X"], self.uart.axes["Y"], 0, self.uart.gripper])
-                self.wait_for_arrival(request)
+                if target_bag_height is None:
+                    print("[AUTO-Z] Bag height unavailable -> Z=0 for safety")
+                else:
+                    print(f"[AUTO-Z] Bag H={target_bag_height:.1f}mm | z_pass={z_pass}mm | z_plant={z_plant}mm")
 
-                # 4.5 LOWER Z-AXIS INTO THE BAG (Go down to Z=50)
-                self.uart.axes["Z"] = 50
+                dropped_in_bag = self.tissues_per_bag - current_tasks[nearest_idx][1]
+                drop_x, drop_y = self.calculate_tissues_drop_pos(
+                    target_bag_pos,
+                    dropped_count=dropped_in_bag,
+                    object_label=target_label,
+                )
+
+                # Move horizontally above bag rim first
+                self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"] = drop_x, drop_y, z_pass
                 self.uart.send_data([request, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper])
                 self.wait_for_arrival(request)
 
-                # 4.6 OPEN GRIPPER TO RELEASE (Change gripper angle to 90)
-                self.uart.gripper = 90 
+                # Lower Z into bag to plant seedling
+                self.uart.axes["Z"] = z_plant
+                self.uart.send_data([request, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper])
+                self.wait_for_arrival(request)
+
+                # Release gripper
+                self.uart.gripper = 90
                 self.uart.send_data([3, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper])
-                time.sleep(0.5) 
+                time.sleep(0.5)
 
-                # 4.7 LIFT Z-AXIS BACK TO SAFE HEIGHT (Back to Z=0)
-                self.uart.axes["Z"] = 0
+                # Lift Z back to safe height above bag rim
+                self.uart.axes["Z"] = z_pass
                 self.uart.send_data([request, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper])
                 self.wait_for_arrival(request)
 
-                # Clear bag detection data to prepare for the next cycle
-                with self.camera.lock:
-                    self.camera.last_detected_tissues = []
+                self.camera.clear_tissue_detections()
 
-                # --- STEP 5: UPDATE TASK STATUS ---
+                # --- STEP 6: UPDATE TASK STATUS ---
                 current_tasks[nearest_idx][1] -= 1
                 if current_tasks[nearest_idx][1] <= 0:
                     print(f"[INFO] Bag at {target_bag_pos} is complete.")
                     current_tasks.pop(nearest_idx)
 
             print("\n[RUN] All bags filled. Returning home...")
+            self.uart.axes = {"X": 0, "Y": 0, "Z": 0}
             self.uart.send_data([request, 0, 0, 0, 90])
 
     def run_demo(self, request=2):
@@ -1256,16 +1393,34 @@ class CameraDetect(threading.Thread):
                         u_final, v_final, w_px, h_px, box_points = obb
                         cv2.drawContours(draw, [box_points], 0, self.CLASS_COLORS[label], 2)
 
+                # detections[label].append({
+                #     'center': (u_final, v_final),
+                #     'size_px': (w_px, h_px),
+                #     'bbox': [x1_b, y1_b, x2_b, y2_b],
+                #     'size': (obj_w_mm, obj_h_mm)
+                # })
+
+                height_mm = None          
+                if label == "bag":
+                    local_bag_pixels.append((u_final, v_final))
+                    is_real_bbox = True
+                    # Estimate depth (camera-to-bag distance) via ray-casting
+                    depth_h = self.mapping.estimate_depth_from_bbox(w_px, h_px)
+                    p_world = self.mapping.pixel_to_world_3d(u, v, depth_h)
+
+                    # Back-derive real length/width (mm) from pixel size + estimated depth
+                    fx, fy = self.K[0, 0], self.K[1, 1]
+                    length_mm = w_px * depth_h / fx
+                    width_mm = h_px * depth_h / fy
+                    height_mm = -(float(self.mapping.C_robot[2]) + float(p_world[2]))
+
                 detections[label].append({
                     'center': (u_final, v_final),
                     'size_px': (w_px, h_px),
                     'bbox': [x1_b, y1_b, x2_b, y2_b],
-                    'size': (obj_w_mm, obj_h_mm)
+                    'size': (obj_w_mm, obj_h_mm),
+                    'height_mm': height_mm
                 })
-
-                if label == "bag":
-                    local_bag_pixels.append((u_final, v_final))
-                    is_real_bbox = True
 
                 cv2.circle(draw, (int(u_final), int(v_final)), 5, self.CLASS_COLORS[label], -1)
                 cv2.line(draw, (int(self.cx), int(self.cy)), (int(u_final), int(v_final)), (0, 255, 255), 2)
@@ -1295,7 +1450,7 @@ class CameraDetect(threading.Thread):
 
                 # Real-world offset (mm) from camera optical center to bag center, robot-aligned axes
                 dx, dy, dz = float(p_world[0]), float(p_world[1]), float(p_world[2])
-
+    
                 # Draw dimension + offset info near top-left of frame
                 y_offset = 70 + (i * 30)
                 text_info = f"Bag-{i+1}: {length_mm:.1f}x{width_mm:.1f}x{height_mm:.1f}mm"
