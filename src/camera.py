@@ -30,7 +30,9 @@ class Mapping:
         self.SEEDLING_PICK_OFFSET_MM = 0.0      # Offset from Z_MAX_LIMIT_MM for seedlings near table
         self.BAG_PASS_CLEARANCE_MM = 15.0       # Clearance above bag rim (10-20mm) when traveling with seedling
         self.BAG_PLANT_DEPTH_MM = 20.0          # Depth below bag rim (mm) to insert/plant seedling
-
+        self.BAG_DEFAULT_HEIGHT_MM = 65.0       # Used when the bag height is not measured yet
+        self.VIEW_Z_MAX_MM = 20.0               # Max Z (camera lowered) while viewing the bag
+        
         # Homography and intrinsic matrix
         self.H_tissue = Camera_params["H_tissue"]
         # self.H_bag = Camera_params["H_bag"]
@@ -226,7 +228,7 @@ class Mapping:
         z_pass = (
             self.Z_MAX_LIMIT_MM
             - float(bag_height_mm)
-            - float(self.camera_gripper_mm[2])
+            # - float(self.camera_gripper_mm[2])
             - self.BAG_PASS_CLEARANCE_MM
         )
         return int(np.clip(round(z_pass), 0, self.Z_MAX_LIMIT_MM))
@@ -238,11 +240,22 @@ class Mapping:
         z_rim = (
             self.Z_MAX_LIMIT_MM
             - float(bag_height_mm)
-            - float(self.camera_gripper_mm[2])
+            # - float(self.camera_gripper_mm[2])
         )
         z_plant = z_rim + self.BAG_PLANT_DEPTH_MM
         return int(np.clip(round(z_plant), 0, self.Z_MAX_LIMIT_MM))
 
+    def _compute_view_xy(self, bag_final_xy, bag_height_mm=None, z_now=0.0):
+        # Carriage XY that puts the bag centre exactly on the optical centre (cx, cy), compensating the camera tilt
+        h = self.BAG_DEFAULT_HEIGHT_MM if bag_height_mm is None else float(bag_height_mm)
+        # Camera-to-bag-top distance along the optical axis (camera is lowered by z_now)
+        depth_c = (-h - (float(self.C_robot[2]) + float(z_now))) / float(self.R[2, 2])
+        # Horizontal offset (x, y) of the point seen at (cx, cy)
+        off_c = depth_c * self.R[2, :2]
+        view_x = bag_final_xy[0] + self.camera_gripper_mm[0] - off_c[0]
+        view_y = bag_final_xy[1] + self.camera_gripper_mm[1] - off_c[1]
+        return view_x, view_y
+    
     def _align_optical_center_to_bag(self, request=2, max_iters=2, tol_mm=2.0, max_step_mm=25.0):
         if self.camera is None:
             return
@@ -918,11 +931,13 @@ class Mapping:
                 target_bag_pos = current_tasks[nearest_idx][0]
 
                 # --- STEP 4: MOVE CAMERA TO BAG CENTER & ALIGN (cx, cy) ---
-                view_x = int(np.clip(round(target_bag_pos[0] + self.camera_gripper_mm[0]), 0, self.limit_x_wp))
-                view_y = int(np.clip(round(target_bag_pos[1] + self.camera_gripper_mm[1]), 0, self.limit_y_wp))
                 travel_z = self.uart.axes["Z"]
+                view_z = min(travel_z, self.VIEW_Z_MAX_MM)   # keep the camera high enough to see the whole bag
+                vx, vy = self._compute_view_xy(target_bag_pos, None, view_z)
+                view_x = int(np.clip(round(vx), 0, self.limit_x_wp))
+                view_y = int(np.clip(round(vy), 0, self.limit_y_wp))
 
-                self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"] = view_x, view_y, travel_z
+                self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"] = view_x, view_y, view_z
                 self.uart.send_data([request, self.uart.axes["X"], self.uart.axes["Y"], self.uart.axes["Z"], self.uart.gripper])
                 self.wait_for_arrival(request)
 
@@ -1075,8 +1090,7 @@ class Mapping:
                 target_bag_pos = current_tasks[0][0]
 
                 # Move camera to fixed bag center with mechanical offsets
-                view_x = target_bag_pos[0] + self.camera_gripper_mm[0]
-                view_y = target_bag_pos[1] + self.camera_gripper_mm[1]
+                view_x, view_y = self._compute_view_xy(target_bag_pos)
                 print(f"view_x: {view_x}")
                 print(f"view_y: {view_y}")
                 self.uart.axes["X"], self.uart.axes["Y"] = int(view_x), int(view_y)
