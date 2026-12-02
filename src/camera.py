@@ -328,18 +328,24 @@ class Mapping:
                     self.camera_bag_mm = None
                 return self.compute_final_base_position()
 
-            world_points = []
+            results_xyh = []
             for item in bags_data:
-                u, v = item['center']
-                w_px, h_px = item['size_px']         
-                depth = self.estimate_depth_from_bbox(w_px, h_px)
-                p_world = self.pixel_to_world_3d(u, v, depth)
-                world_points.append(p_world)
+              u, v = item['center']
+              w_px, h_px = item['size_px']
+              depth = self.estimate_depth_from_bbox(w_px, h_px)
+              p_world = self.pixel_to_world_3d(u, v, depth)
+
+              target_x = self.base_camera_mm[0] + float(p_world[0]) - self.camera_gripper_mm[0]
+              target_y = self.base_camera_mm[1] + float(p_world[1]) - self.camera_gripper_mm[1]
+              if 0 <= target_x <= self.limit_x_wp and 0 <= target_y <= self.limit_y_wp:
+                  bag_h = item.get("height_mm")
+                  h_val = np.nan if (bag_h is None or np.isnan(bag_h)) else float(bag_h)
+                  results_xyh.append([target_x, target_y, h_val])
 
             with self.lock:
-                self.camera_bag_mm = np.array(world_points, dtype=np.float64)  
+                self.camera_bag_mm = np.array([r[:2] for r in results_xyh], dtype=np.float64) if results_xyh else None
 
-            return self.compute_final_base_position(is_3d=True)
+            return results_xyh if results_xyh else None
 
         elif object_label in ("banana", "strawberry", "sweet potato"):
             with self.camera.lock:
@@ -485,9 +491,9 @@ class Mapping:
                         # raw_final_position = self.compute_final_base_position()
                         # label = self.camera.get_current_detected_label()
                         raw_final_position = self.get_final_position(result, object_label="bag")            # Mapping must detect only bag, no need to detect other labels
-                        print(f"Raw final position: {raw_final_position}")
+                        print(f"Raw final position [x, y, h]: {raw_final_position}")
                         if raw_final_position is not None:
-                            list_raw_final_position.append(raw_final_position)
+                            list_raw_final_position.extend(raw_final_position)
                                 
                         arrival_flag = True 
                     
@@ -523,45 +529,47 @@ class Mapping:
         if not raw_list:
             print("Error: No positions were collected!")
             return []
-            
-        position_lst = np.array(raw_list) 
+        
+        normalized = []
+        for entry in raw_list:
+            arr = np.asarray(entry, dtype=np.float64).ravel()
+            if arr.size >= 3:
+                normalized.append([arr[0], arr[1], arr[2]])
+            elif arr.size == 2:
+                normalized.append([arr[0], arr[1], np.nan])
 
-        # Now this line will work perfectly
+        if not normalized:
+            print("Error: No valid positions were collected!")
+            return []
+        
+        position_lst = np.array(normalized, dtype=np.float64)
         position_lst_sorted = position_lst[position_lst[:, 0].argsort()]
 
         # --- STEP 1: Preliminary Clustering (Absolute threshold for X and Y) ---
         pre_clusters = []
         threshold_val = 2.0  # 2mm Threshold
-
-        if len(position_lst_sorted) > 0:
-            curr_group = [position_lst_sorted[0]]
         
-            for i in range(1, len(position_lst_sorted)):
-                prev_point = curr_group[-1]
-                curr_point = position_lst_sorted[i]
-            
-                # Check thresholds for both X and Y axes
-                # Join group if both X and Y distances are within 2mm
-                if abs(curr_point[0] - prev_point[0]) <= threshold_val and \
-                abs(curr_point[1] - prev_point[1]) <= threshold_val:
-                    curr_group.append(curr_point)
-                else:
-                    pre_clusters.append(np.array(curr_group))
-                    curr_group = [curr_point]
-                
-            pre_clusters.append(np.array(curr_group))
+        curr_group = [position_lst_sorted[0]]
+        for i in range(1, len(position_lst_sorted)):
+            prev_point = curr_group[-1]
+            curr_point = position_lst_sorted[i]
+
+            if abs(curr_point[0] - prev_point[0]) <= threshold_val and \
+               abs(curr_point[1] - prev_point[1]) <= threshold_val:
+                curr_group.append(curr_point)
+            else:
+                pre_clusters.append(np.array(curr_group))
+                curr_group = [curr_point]
+        pre_clusters.append(np.array(curr_group))
 
         # --- STEP 2: Fine Filtering around Centroid ---
         final_clusters = []
         for cluster in pre_clusters:
-            center = np.mean(cluster, axis=0)
-        
-            # Filter: Points must stay within (Centroid ± Threshold) for both X and Y
+            center_xy = np.mean(cluster[:, :2], axis=0)
             refined_group = cluster[
-                (np.abs(cluster[:, 0] - center[0]) <= threshold_val) &
-                (np.abs(cluster[:, 1] - center[1]) <= threshold_val)
+                (np.abs(cluster[:, 0] - center_xy[0]) <= threshold_val) &
+                (np.abs(cluster[:, 1] - center_xy[1]) <= threshold_val)
             ]
-        
             if len(refined_group) > 0:
                 final_clusters.append(refined_group)
 
@@ -592,29 +600,33 @@ class Mapping:
                 warning_msg = "SAFE: No significant noise detected."
 
             if not should_remap:
-                # --- NEW LOGIC: Re-sort valid clusters by Euclidean distance to (0,0) ---
                 valid_clusters = sorted_clusters[:self.numbers_of_bag]
-                
-                # The closest cluster to (0,0) will now be Rank 1
-                valid_clusters.sort(key=self.compute_euclidean_dist)
+                valid_clusters.sort(key=lambda c: self.compute_euclidean_dist(np.mean(c[:, :2], axis=0)))
                 
                 #Extract final coordinates in the new optimized order
                 for cluster in valid_clusters:
-                    avg_pos = np.mean(cluster, axis=0)
-                    final_positions.append(np.round(avg_pos, 2).tolist())
+                    avg_xy = np.mean(cluster[:, :2], axis=0)
+                    valid_h = cluster[:, 2][~np.isnan(cluster[:, 2])]
+                    avg_h = float(np.median(valid_h)) if len(valid_h) > 0 else float(self.BAG_DEFAULT_HEIGHT_MM)
+
+                    x_int = int(np.floor(avg_xy[0] + 0.5))
+                    y_int = int(np.floor(avg_xy[1] + 0.5))
+                    h_val = round(avg_h, 2)
+                    final_positions.append([x_int, y_int, h_val])
         else:
             warning_msg = "ERROR: Failed to find the required number of clusters."
 
         # --- DEBUG & RESULTS ---
-        print(f"\n--- 2D SYSTEM ANALYSIS (n={self.numbers_of_bag}) ---")
+        print(f"\n--- 3D SYSTEM ANALYSIS (n={self.numbers_of_bag}) ---")
         # Logic display adjusted to show actual pick order if not re-mapping
         display_list = valid_clusters if (not should_remap and len(final_positions) > 0) else final_selection
         
         for i, g in enumerate(display_list):
             label = "[VALID OBJECT]" if i < self.numbers_of_bag else "[SUSPECTED NOISE]"
-            centroid = np.mean(g, axis=0)
-            dist = np.sqrt(centroid[0]**2 + centroid[1]**2)
-            print(f"Rank {i+1} {label}: {len(g)} points | Dist: {dist:.1f}mm | Centroid: {np.round(centroid, 1)}")
+            centroid_xy = np.mean(g[:, :2], axis=0)
+            dist = np.sqrt(centroid_xy[0]**2 + centroid_xy[1]**2)
+            h_info = f" | H: {final_positions[i][2]}mm" if (not should_remap and i < len(final_positions)) else ""
+            print(f"Rank {i+1} {label}: {len(g)} points | Dist: {dist:.1f}mm | Centroid: {np.round(centroid_xy, 1)}{h_info}")
 
         print("-" * 50)
         if should_remap:
@@ -622,7 +634,7 @@ class Mapping:
             return []
         print(f"CONCLUSION: {warning_msg} -> Ready.")
             
-        return np.floor(np.array(final_positions) + 0.5).astype(int).tolist()
+        return final_positions
         
     def mapping(self, request=2):
         # Reset final positions list for mapping
@@ -664,16 +676,9 @@ class Mapping:
             if not raw_list:
                 print("[MAPPING] Error: No data collected during scan.")
                 return []
-            
-            # Flattend from 2D list to 1D list for before push in filtering function
-            flattened_list = []
-            for frame_data in raw_list:
-                if frame_data is not None: 
-                    for bag in frame_data: 
-                        flattened_list.append(bag)
 
             print("[MAPPING] Scanning finished. Analyzing data...")
-            self.final_positions_lst = self.filtering_positions_lst(flattened_list)
+            self.final_positions_lst = self.filtering_positions_lst(raw_list)
             print(f"Final positions are: {self.final_positions_lst}")
             time.sleep(2)
             # Go to base
@@ -851,7 +856,7 @@ class Mapping:
         
         if self.tissues_per_bag >= 0:
             # Initialize task management: [ [x, y], number of tissues ]
-            current_tasks = [[list(pos), self.tissues_per_bag] for pos in self.final_positions_lst]
+            current_tasks = [[list(pos[:2]), self.tissues_per_bag, float(pos[2]) if len(pos) >= 3 else float(self.BAG_DEFAULT_HEIGHT_MM)] for pos in self.final_positions_lst]
 
             while current_tasks:
                 # --- STEP 1: MOVE TO FIXED SOURCE STATION ---
@@ -998,11 +1003,11 @@ class Mapping:
         
         # Fixed bag position for demo (X=100mm, Y=40mm)
         # fixed_bag_pos = [[150.0, 30.0], [180.0, 60.0], [100.0, 100.0]]
-        fixed_bag_pos = [[150.0, 30.0], [100.0, 100.0]]
+        fixed_bag_pos = [[150.0, 30.0, 65.0], [100.0, 100.0, 65.0]]
 
         print(f"[DEMO] Total simulated bags configured: {len(fixed_bag_pos)}")
         for idx, pos in enumerate(fixed_bag_pos):
-           print(f"  -> Bag {idx + 1}: X={pos[0]}, Y={pos[1]}")
+            print(f"  -> Bag {idx + 1}: X={pos[0]}, Y={pos[1]}, H={pos[2]}mm")
         # Bypass mapping by hardcoding the simulated bag position
         self.final_positions_lst = fixed_bag_pos
 
@@ -1014,7 +1019,7 @@ class Mapping:
         
         if self.tissues_per_bag >= 0:
             # Initialize task queue with the fixed bag position
-            current_tasks = [[list(pos), self.tissues_per_bag] for pos in self.final_positions_lst]
+            current_tasks = [[list(pos[:2]), self.tissues_per_bag, float(pos[2]) if len(pos) >= 3 else float(self.BAG_DEFAULT_HEIGHT_MM)] for pos in self.final_positions_lst]
 
             while current_tasks:
                 # --- STEP 1: MOVE TO FIXED PICKUP STATION (30, 50) ---
@@ -1420,7 +1425,7 @@ class CameraDetect(threading.Thread):
                     is_real_bbox = True
                     # Estimate depth (camera-to-bag distance) via ray-casting
                     depth_h = self.mapping.estimate_depth_from_bbox(w_px, h_px)
-                    p_world = self.mapping.pixel_to_world_3d(u, v, depth_h)
+                    p_world = self.mapping.pixel_to_world_3d(u_final, v_final, depth_h)
 
                     # Back-derive real length/width (mm) from pixel size + estimated depth
                     fx, fy = self.K[0, 0], self.K[1, 1]
